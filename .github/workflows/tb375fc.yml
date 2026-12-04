@@ -149,6 +149,7 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: write
+      actions: read
     env:
       MKOSI_FORCE_USERNS_FALLBACK: "1"
       RELEASE_TAG: ${{ needs.release.outputs.tag }}
@@ -199,6 +200,74 @@ jobs:
           sudo sysctl --ignore --write kernel.apparmor_restrict_unprivileged_unconfined=0
           sudo sysctl --ignore --write kernel.apparmor_restrict_unprivileged_userns=0
           tools/image/tools-tree.sh "$BUNTOS_TOOLS_TREE"
+
+      - name: Compile the desktop components
+        if: inputs.stage == 'image'
+        shell: bash
+        run: |
+          export BUNTOS_COMMIT="${SOURCE_REVISION:0:12}"
+          tools/image/cargo-debian.sh build --release --locked --workspace
+
+      - name: Wait for a continuing kernel build
+        if: inputs.stage == 'image'
+        timeout-minutes: 90
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kernel_pattern='^linux-image-7\.2\.12-tb375fc_.*_arm64\.deb        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while read -r deb directory; do
+            target="$BUNTOS_BUILD_DIR/tb375fc/$directory"
+            mkdir -p "$target"
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "${deb}_*_arm64.deb" --dir "$target"
+          done <<'PACKAGES'
+          linux-image-7.2.12-tb375fc deb
+          buntos-mesa mesa-deb
+          buntos-upower upower-deb
+          buntos-tb375fc-vaapi vaapi-deb
+          buntos-libcamera libcamera-deb
+          PACKAGES
+
+      - name: Build the Linux image
+        shell: bash
+        run: |
+          BUNTOS_CARGO="$PWD/tools/image/cargo-debian.sh" tools/image/build.sh lenovo-tb375fc
+          test -s "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw"
+          file "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw"
+
+      - name: Publish the compressed root image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_dir="$WORK/release"
+          mkdir -p "$release_dir"
+          zstd -q -T0 -5 --stdout -- "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw" |
+            split -b 1500M -d -a 2 -- - "$release_dir/buntos.root-arm64.raw.zst.part-"
+          gh release upload "$RELEASE_TAG" "$release_dir"/buntos.root-arm64.raw.zst.part-* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          printf '%s\n' "### Generic TB375FC image" \
+            "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG" \
+            "Join the numbered Zstandard parts in order and then decompress the resulting stream." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          run_id="${RELEASE_TAG#cloud-}"
+          while true; do
+            assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.assets[].name')
+            if grep -qE "$kernel_pattern" <<< "$assets"; then
+              break
+            fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+              --jq '.jobs[] | select(.name == "Build kernel") | .status')
+            case "$state" in
+              queued|in_progress|waiting|requested) sleep 45 ;;
+              *) echo "The kernel build ended before publishing its package." >&2; exit 1 ;;
+            esac
+          done
 
       - name: Fetch the five packages from this run
         shell: bash
