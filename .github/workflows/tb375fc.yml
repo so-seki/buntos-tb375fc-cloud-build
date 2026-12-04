@@ -1,0 +1,218 @@
+name: Build buntOS TB375FC on native ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPOSITORY: blackmallangcow/buntos-TB375FC
+  SOURCE_REVISION: cf2313506a231543ac47e3605404d862e78ac4ae
+
+jobs:
+  release:
+    name: Reserve a download location
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: write
+    steps:
+      - name: Prepare build release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="cloud-${GITHUB_RUN_ID}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --title "TB375FC ARM64 build ${GITHUB_RUN_NUMBER}" \
+              --notes "Components built from https://github.com/$SOURCE_REPOSITORY/tree/$SOURCE_REVISION . Generic build for TB375FC. A complete build also includes the compressed root image."
+          fi
+
+  packages:
+    name: Build ${{ matrix.package }}
+    needs: release
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 170
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: kernel
+            directory: deb
+            deb: linux-image-7.2.12-tb375fc
+          - package: mesa
+            directory: mesa-deb
+            deb: buntos-mesa
+          - package: upower
+            directory: upower-deb
+            deb: buntos-upower
+          - package: vaapi
+            directory: vaapi-deb
+            deb: buntos-tb375fc-vaapi
+          - package: libcamera
+            directory: libcamera-deb
+            deb: buntos-libcamera
+    env:
+      PACKAGE: ${{ matrix.package }}
+      PACKAGE_DIRECTORY: ${{ matrix.directory }}
+      DEB_NAME: ${{ matrix.deb }}
+    steps:
+      - name: Fetch the pinned public source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+
+      - name: Check the runner and allocate workspace
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          free_bytes() { df --output=avail -B1 "$1" | tail -1; }
+          work="$HOME/buntos-cloud"
+          if [[ -d /mnt ]] && (( $(free_bytes /mnt) > $(free_bytes /) )); then
+            work=/mnt/buntos-cloud
+          fi
+          sudo install -d -o "$(id -u)" -g "$(id -g)" "$work"
+          if [[ "$PACKAGE" = kernel ]] && (( $(free_bytes "$work") < 30 * 1024**3 )); then
+            # These preinstalled tools are unrelated to this one-use runner.
+            sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+              /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          fi
+          echo "BUNTOS_BUILD_DIR=$work/build" >> "$GITHUB_ENV"
+          printf 'Architecture: %s; logical CPUs: %s\n' "$(uname -m)" "$(nproc)"
+          df -h "$work"
+
+      - name: Install native kernel build dependencies
+        if: matrix.package == 'kernel'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio debhelper debian-archive-keyring \
+            device-tree-compiler dpkg-dev fakeroot flex kmod libdw-dev \
+            libelf-dev libncurses-dev libssl-dev lz4 pahole rsync sqv xz-utils zstd
+
+      - name: Compile the ARM64 package
+        shell: bash
+        run: |
+          if [[ "$PACKAGE" = kernel ]]; then
+            kernel/tb375fc/build.sh image
+          else
+            "bsp/lenovo-tb375fc/$PACKAGE/build.sh"
+          fi
+
+      - name: Verify and publish the generic package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          packages=( "$BUNTOS_BUILD_DIR/tb375fc/$PACKAGE_DIRECTORY/$DEB_NAME"_*_arm64.deb )
+          test "${#packages[@]}" -eq 1
+          package_file=${packages[0]}
+          test "$(dpkg-deb -f "$package_file" Architecture)" = arm64
+          test "$(dpkg-deb -f "$package_file" Package)" = "$DEB_NAME"
+          gh release upload "cloud-${GITHUB_RUN_ID}" "$package_file" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  image:
+    name: Assemble the generic TB375FC image
+    needs: packages
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    env:
+      MKOSI_FORCE_USERNS_FALLBACK: "1"
+    steps:
+      - name: Fetch the pinned public source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+
+      - name: Allocate workspace
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          free_bytes() { df --output=avail -B1 "$1" | tail -1; }
+          work="$HOME/buntos-cloud"
+          if [[ -d /mnt ]] && (( $(free_bytes /mnt) > $(free_bytes /) )); then
+            work=/mnt/buntos-cloud
+          fi
+          sudo install -d -o "$(id -u)" -g "$(id -g)" "$work"
+          if (( $(free_bytes "$work") < 30 * 1024**3 )); then
+            sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+              /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          fi
+          mkdir -p "$work/build"
+          ln -s "$work/build" "$HOME/buntos-build"
+          {
+            echo "WORK=$work"
+            echo "BUNTOS_BUILD_DIR=$HOME/buntos-build"
+            echo "BUNTOS_IMAGE_DIR=$work/image"
+            echo "BUNTOS_TOOLS_TREE=$work/tools"
+            echo "CARGO_TARGET_DIR=$work/build/cargo-target"
+            echo "BUNTOS_CARGO_CACHE=$work/cache/cargo-debian"
+            echo "XDG_CACHE_HOME=$work/cache"
+          } >> "$GITHUB_ENV"
+          df -h "$work"
+
+      - name: Install image tooling
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sqv zstd
+          mkosi_version=$(sed -n 's/^MKOSI_VERSION=//p' tools/devvm/setup.sh)
+          pipx install "git+https://github.com/systemd/mkosi.git@$mkosi_version"
+          pipx environment --value PIPX_BIN_DIR >> "$GITHUB_PATH"
+          # Use the same mkosi user namespace setup as the upstream CI workflow.
+          sudo sysctl --ignore --write kernel.apparmor_restrict_unprivileged_unconfined=0
+          sudo sysctl --ignore --write kernel.apparmor_restrict_unprivileged_userns=0
+          tools/image/tools-tree.sh "$BUNTOS_TOOLS_TREE"
+
+      - name: Fetch the five packages from this run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while read -r deb directory; do
+            target="$BUNTOS_BUILD_DIR/tb375fc/$directory"
+            mkdir -p "$target"
+            gh release download "cloud-${GITHUB_RUN_ID}" --repo "$GITHUB_REPOSITORY" \
+              --pattern "${deb}_*_arm64.deb" --dir "$target"
+          done <<'PACKAGES'
+          linux-image-7.2.12-tb375fc deb
+          buntos-mesa mesa-deb
+          buntos-upower upower-deb
+          buntos-tb375fc-vaapi vaapi-deb
+          buntos-libcamera libcamera-deb
+          PACKAGES
+
+      - name: Build the Linux image
+        shell: bash
+        run: |
+          BUNTOS_CARGO="$PWD/tools/image/cargo-debian.sh" tools/image/build.sh lenovo-tb375fc
+          test -s "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw"
+          file "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw"
+
+      - name: Publish the compressed root image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_dir="$WORK/release"
+          mkdir -p "$release_dir"
+          zstd -q -T0 -5 --stdout -- "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw" |
+            split -b 1500M -d -a 2 -- - "$release_dir/buntos.root-arm64.raw.zst.part-"
+          gh release upload "cloud-${GITHUB_RUN_ID}" "$release_dir"/buntos.root-arm64.raw.zst.part-* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          printf '%s\n' "### Generic TB375FC image" \
+            "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/cloud-${GITHUB_RUN_ID}" \
+            "Join the numbered Zstandard parts in order and then decompress the resulting stream." \
+            >> "$GITHUB_STEP_SUMMARY"
