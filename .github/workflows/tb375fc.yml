@@ -2,6 +2,16 @@ name: Build buntOS TB375FC on native ARM64
 
 on:
   workflow_dispatch:
+    inputs:
+      stage:
+        description: Build everything, retry one package, or assemble a release with completed packages
+        type: choice
+        options: [all, kernel, mesa, upower, vaapi, libcamera, image]
+        default: all
+      release_tag:
+        description: Existing cloud-<run ID> tag to continue, or leave empty for a new build
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -16,49 +26,55 @@ jobs:
     runs-on: ubuntu-26.04-arm
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Prepare build release
+      - name: Select the build stages and release
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_STAGE: ${{ inputs.stage }}
+          RESUME_RELEASE: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          tag="cloud-${GITHUB_RUN_ID}"
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          tag="${RESUME_RELEASE:-cloud-$GITHUB_RUN_ID}"
+          [[ "$tag" =~ ^cloud-[0-9]+$ ]]
+          if [[ -n "$RESUME_RELEASE" || "$BUILD_STAGE" = image ]]; then
+            notes=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .body)
+            [[ "$notes" = *"$SOURCE_REVISION"* ]]
+          elif ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --silent; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --prerelease --title "TB375FC ARM64 build ${GITHUB_RUN_NUMBER}" \
               --notes "Components built from https://github.com/$SOURCE_REPOSITORY/tree/$SOURCE_REVISION . Generic build for TB375FC. A complete build also includes the compressed root image."
           fi
+          matrix=$(jq -cn --arg stage "$BUILD_STAGE" '
+            [
+              {package: "kernel", directory: "deb", deb: "linux-image-7.2.12-tb375fc"},
+              {package: "mesa", directory: "mesa-deb", deb: "buntos-mesa"},
+              {package: "upower", directory: "upower-deb", deb: "buntos-upower"},
+              {package: "vaapi", directory: "vaapi-deb", deb: "buntos-tb375fc-vaapi"},
+              {package: "libcamera", directory: "libcamera-deb", deb: "buntos-libcamera"}
+            ] | {include: map(select($stage == "all" or .package == $stage))}
+          ')
+          printf 'tag=%s\nmatrix=%s\n' "$tag" "$matrix" >> "$GITHUB_OUTPUT"
 
   packages:
     name: Build ${{ matrix.package }}
     needs: release
+    if: inputs.stage != 'image'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 170
     permissions:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - package: kernel
-            directory: deb
-            deb: linux-image-7.2.12-tb375fc
-          - package: mesa
-            directory: mesa-deb
-            deb: buntos-mesa
-          - package: upower
-            directory: upower-deb
-            deb: buntos-upower
-          - package: vaapi
-            directory: vaapi-deb
-            deb: buntos-tb375fc-vaapi
-          - package: libcamera
-            directory: libcamera-deb
-            deb: buntos-libcamera
+      matrix: ${{ fromJSON(needs.release.outputs.matrix) }}
     env:
       PACKAGE: ${{ matrix.package }}
       PACKAGE_DIRECTORY: ${{ matrix.directory }}
       DEB_NAME: ${{ matrix.deb }}
+      RELEASE_TAG: ${{ needs.release.outputs.tag }}
     steps:
       - name: Fetch the pinned public source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -102,7 +118,13 @@ jobs:
           if [[ "$PACKAGE" = kernel ]]; then
             kernel/tb375fc/build.sh image
           else
-            "bsp/lenovo-tb375fc/$PACKAGE/build.sh"
+            script="bsp/lenovo-tb375fc/$PACKAGE/build.sh"
+            if [[ "$PACKAGE" = libcamera ]]; then
+              # The selected Meson configuration already disables Qt and documentation.
+              sed -i 's/--no-install-recommends build-dep "libcamera=/--no-install-recommends --arch-only --build-profiles=nodoc,pkg.libcamera.noqt build-dep "libcamera=/' "$script"
+              grep -Fq -- '--build-profiles=nodoc,pkg.libcamera.noqt' "$script"
+            fi
+            "$script"
           fi
 
       - name: Verify and publish the generic package
@@ -116,18 +138,20 @@ jobs:
           package_file=${packages[0]}
           test "$(dpkg-deb -f "$package_file" Architecture)" = arm64
           test "$(dpkg-deb -f "$package_file" Package)" = "$DEB_NAME"
-          gh release upload "cloud-${GITHUB_RUN_ID}" "$package_file" \
+          gh release upload "$RELEASE_TAG" "$package_file" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
   image:
     name: Assemble the generic TB375FC image
-    needs: packages
+    needs: [release, packages]
+    if: ${{ !cancelled() && needs.release.result == 'success' && ((inputs.stage == 'all' && needs.packages.result == 'success') || inputs.stage == 'image') }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 150
     permissions:
       contents: write
     env:
       MKOSI_FORCE_USERNS_FALLBACK: "1"
+      RELEASE_TAG: ${{ needs.release.outputs.tag }}
     steps:
       - name: Fetch the pinned public source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -184,7 +208,7 @@ jobs:
           while read -r deb directory; do
             target="$BUNTOS_BUILD_DIR/tb375fc/$directory"
             mkdir -p "$target"
-            gh release download "cloud-${GITHUB_RUN_ID}" --repo "$GITHUB_REPOSITORY" \
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --pattern "${deb}_*_arm64.deb" --dir "$target"
           done <<'PACKAGES'
           linux-image-7.2.12-tb375fc deb
@@ -210,9 +234,9 @@ jobs:
           mkdir -p "$release_dir"
           zstd -q -T0 -5 --stdout -- "$BUNTOS_IMAGE_DIR/buntos.root-arm64.raw" |
             split -b 1500M -d -a 2 -- - "$release_dir/buntos.root-arm64.raw.zst.part-"
-          gh release upload "cloud-${GITHUB_RUN_ID}" "$release_dir"/buntos.root-arm64.raw.zst.part-* \
+          gh release upload "$RELEASE_TAG" "$release_dir"/buntos.root-arm64.raw.zst.part-* \
             --repo "$GITHUB_REPOSITORY" --clobber
           printf '%s\n' "### Generic TB375FC image" \
-            "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/cloud-${GITHUB_RUN_ID}" \
+            "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG" \
             "Join the numbered Zstandard parts in order and then decompress the resulting stream." \
             >> "$GITHUB_STEP_SUMMARY"
